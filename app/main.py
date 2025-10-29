@@ -119,9 +119,11 @@ async def upload_files(
         if not file.filename.lower().endswith(('.xlsx', '.xls', '.csv')):
             raise HTTPException(status_code=400, detail=f"不支持的文件格式: {file.filename}")
         
-        # 生成唯一文件名
+        # 生成唯一文件名，保留原始文件名信息
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        filename = f"{user.user_uuid}_{timestamp}_{file.filename}"
+        # 使用特殊分隔符将原始文件名编码到临时文件名中
+        safe_original_name = file.filename.replace(".", "_DOT_").replace(" ", "_SPACE_")
+        filename = f"{user.user_uuid}_{timestamp}_ORIG_{safe_original_name}"
         file_path = os.path.join("temp_files", filename)
         
         # 保存文件
