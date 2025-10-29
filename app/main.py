@@ -300,10 +300,28 @@ async def download_file(
         raise HTTPException(status_code=404, detail="文件不存在")
     
     filename = os.path.basename(task.output_file)
+    
+    # 根据文件类型设置正确的 MIME 类型
+    if filename.endswith('.zip'):
+        media_type = 'application/zip'
+    elif filename.endswith(('.xlsx', '.xls')):
+        media_type = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    else:
+        media_type = 'application/octet-stream'
+    
+    # 添加额外的响应头来确保正确的文件类型识别
+    headers = {
+        'Content-Disposition': f'attachment; filename="{filename}"',
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+        'Pragma': 'no-cache',
+        'Expires': '0'
+    }
+    
     return FileResponse(
         path=task.output_file,
         filename=filename,
-        media_type='application/octet-stream'
+        media_type=media_type,
+        headers=headers
     )
 
 @app.delete("/api/tasks/{task_id}")
