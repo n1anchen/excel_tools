@@ -1,0 +1,344 @@
+from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Form, Request, Header
+from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.sessions import SessionMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from sqlmodel import Session
+from typing import List, Optional
+import os
+import uuid
+import json
+from datetime import datetime
+import shutil
+from loguru import logger
+
+from .models import get_session, create_db_and_tables
+from .models.database import User, Task, TaskType, TaskStatus
+from .services.user_service import UserService
+from .services.excel_service import ExcelService
+
+# 配置日志
+logger.add("logs/excel_tools.log", rotation="1 day", retention="30 days", level="INFO")
+
+app = FastAPI(title="Excel 处理工具", description="Excel 文件合并与拆分工具", version="1.0.0")
+
+# CORS 配置
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],  # Vue 开发服务器
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Session 中间件
+app.add_middleware(
+    SessionMiddleware,
+    secret_key="excel_tools_secret_key_change_in_production"  # 在生产环境中应该使用更安全的密钥
+)
+
+# 创建必要目录
+os.makedirs("temp_files", exist_ok=True)
+os.makedirs("result_files/merge", exist_ok=True)
+os.makedirs("result_files/split", exist_ok=True)
+os.makedirs("logs", exist_ok=True)
+
+@app.on_event("startup")
+def on_startup():
+    create_db_and_tables()
+    logger.info("Excel 处理工具启动成功")
+
+def get_current_user(
+    request: Request,
+    session: Session = Depends(get_session),
+    x_user_id: Optional[str] = Header(None)
+) -> User:
+    """获取当前用户"""
+    user = UserService.get_or_create_user(session, request, x_user_id)
+    return user
+
+def generate_task_id() -> str:
+    """生成任务ID"""
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    random_part = str(uuid.uuid4())[:8]
+    return f"{timestamp}_{random_part}"
+
+@app.get("/")
+async def read_root():
+    return {"message": "Excel 处理工具 API"}
+
+@app.get("/api/user/info")
+async def get_user_info(user: User = Depends(get_current_user)):
+    """获取用户信息"""
+    return {
+        "user_id": user.user_uuid,
+        "created_at": user.created_at,
+        "last_active": user.last_active
+    }
+
+@app.get("/api/user/tasks")
+async def get_user_tasks(
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session)
+):
+    """获取用户任务列表"""
+    tasks = session.query(Task).filter(Task.user_id == user.id).order_by(Task.created_at.desc()).all()
+    
+    task_list = []
+    for task in tasks:
+        task_info = {
+            "task_id": task.task_id,
+            "task_type": task.task_type,
+            "status": task.status,
+            "created_at": task.created_at,
+            "completed_at": task.completed_at,
+            "error_message": task.error_message,
+        }
+        
+        # 检查输出文件是否存在
+        if task.output_file and os.path.exists(task.output_file):
+            task_info["download_available"] = True
+            task_info["file_size"] = os.path.getsize(task.output_file)
+        else:
+            task_info["download_available"] = False
+            
+        task_list.append(task_info)
+    
+    return {"tasks": task_list}
+
+@app.post("/api/upload")
+async def upload_files(
+    files: List[UploadFile] = File(...),
+    user: User = Depends(get_current_user)
+):
+    """上传文件"""
+    uploaded_files = []
+    
+    for file in files:
+        # 验证文件格式
+        if not file.filename.lower().endswith(('.xlsx', '.xls', '.csv')):
+            raise HTTPException(status_code=400, detail=f"不支持的文件格式: {file.filename}")
+        
+        # 生成唯一文件名
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        filename = f"{user.user_uuid}_{timestamp}_{file.filename}"
+        file_path = os.path.join("temp_files", filename)
+        
+        # 保存文件
+        with open(file_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+        
+        uploaded_files.append({
+            "original_name": file.filename,
+            "saved_path": file_path,
+            "size": os.path.getsize(file_path)
+        })
+        
+        logger.info(f"用户 {user.user_uuid} 上传文件: {file.filename} -> {filename}")
+    
+    return {"files": uploaded_files}
+
+@app.post("/api/merge")
+async def merge_excel(
+    title_rows: int = Form(...),
+    file_paths: str = Form(...),  # JSON 字符串
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session)
+):
+    """合并 Excel 文件"""
+    try:
+        # 解析文件路径
+        paths = json.loads(file_paths)
+        if not paths:
+            raise HTTPException(status_code=400, detail="未选择文件")
+        
+        # 生成任务ID
+        task_id = generate_task_id()
+        
+        # 创建任务记录
+        task = Task(
+            task_id=task_id,
+            user_id=user.id,
+            task_type=TaskType.MERGE,
+            title_rows=title_rows,
+            input_files=json.dumps(paths),
+            status=TaskStatus.PROCESSING,
+            started_at=datetime.now()
+        )
+        session.add(task)
+        session.commit()
+        
+        logger.info(f"开始合并任务: {task_id}, 用户: {user.user_uuid}")
+        
+        try:
+            # 执行合并
+            output_file = ExcelService.merge_excel_files(
+                paths, title_rows, task_id, "result_files"
+            )
+            
+            # 更新任务状态
+            task.status = TaskStatus.COMPLETED
+            task.output_file = output_file
+            task.completed_at = datetime.now()
+            session.add(task)
+            session.commit()
+            
+            logger.info(f"合并任务完成: {task_id}")
+            
+            return {
+                "task_id": task_id,
+                "status": "completed",
+                "download_url": f"/api/download/{task_id}"
+            }
+            
+        except Exception as e:
+            # 更新任务状态为失败
+            task.status = TaskStatus.FAILED
+            task.error_message = str(e)
+            task.completed_at = datetime.now()
+            session.add(task)
+            session.commit()
+            
+            logger.error(f"合并任务失败: {task_id}, 错误: {str(e)}")
+            raise HTTPException(status_code=500, detail=f"合并失败: {str(e)}")
+            
+    except json.JSONDecodeError:
+        raise HTTPException(status_code=400, detail="文件路径格式错误")
+
+@app.post("/api/split")
+async def split_excel(
+    title_rows: int = Form(...),
+    group_column: str = Form(...),
+    file_path: str = Form(...),
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session)
+):
+    """拆分 Excel 文件"""
+    try:
+        if not file_path:
+            raise HTTPException(status_code=400, detail="未选择文件")
+        
+        # 生成任务ID
+        task_id = generate_task_id()
+        
+        # 创建任务记录
+        task = Task(
+            task_id=task_id,
+            user_id=user.id,
+            task_type=TaskType.SPLIT,
+            title_rows=title_rows,
+            group_column=group_column,
+            input_files=json.dumps([file_path]),
+            status=TaskStatus.PROCESSING,
+            started_at=datetime.now()
+        )
+        session.add(task)
+        session.commit()
+        
+        logger.info(f"开始拆分任务: {task_id}, 用户: {user.user_uuid}")
+        
+        try:
+            # 执行拆分
+            output_file = ExcelService.split_excel_file(
+                file_path, title_rows, group_column, task_id, "result_files"
+            )
+            
+            # 更新任务状态
+            task.status = TaskStatus.COMPLETED
+            task.output_file = output_file
+            task.completed_at = datetime.now()
+            session.add(task)
+            session.commit()
+            
+            logger.info(f"拆分任务完成: {task_id}")
+            
+            return {
+                "task_id": task_id,
+                "status": "completed",
+                "download_url": f"/api/download/{task_id}"
+            }
+            
+        except Exception as e:
+            # 更新任务状态为失败
+            task.status = TaskStatus.FAILED
+            task.error_message = str(e)
+            task.completed_at = datetime.now()
+            session.add(task)
+            session.commit()
+            
+            logger.error(f"拆分任务失败: {task_id}, 错误: {str(e)}")
+            raise HTTPException(status_code=500, detail=f"拆分失败: {str(e)}")
+            
+    except Exception as e:
+        if "HTTPException" not in str(type(e)):
+            logger.error(f"拆分任务异常: {str(e)}")
+            raise HTTPException(status_code=500, detail=f"处理失败: {str(e)}")
+        raise e
+
+@app.get("/api/download/{task_id}")
+async def download_file(
+    task_id: str,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session)
+):
+    """下载处理结果"""
+    # 查找任务
+    task = session.query(Task).filter(
+        Task.task_id == task_id,
+        Task.user_id == user.id
+    ).first()
+    
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    
+    if task.status != TaskStatus.COMPLETED:
+        raise HTTPException(status_code=400, detail="任务未完成")
+    
+    if not task.output_file or not os.path.exists(task.output_file):
+        raise HTTPException(status_code=404, detail="文件不存在")
+    
+    filename = os.path.basename(task.output_file)
+    return FileResponse(
+        path=task.output_file,
+        filename=filename,
+        media_type='application/octet-stream'
+    )
+
+@app.delete("/api/tasks/{task_id}")
+async def delete_task(
+    task_id: str,
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session)
+):
+    """删除任务"""
+    task = session.query(Task).filter(
+        Task.task_id == task_id,
+        Task.user_id == user.id
+    ).first()
+    
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    
+    # 删除输出文件
+    if task.output_file and os.path.exists(task.output_file):
+        try:
+            # 删除文件
+            os.remove(task.output_file)
+            # 删除任务目录（如果为空）
+            task_dir = os.path.dirname(task.output_file)
+            if os.path.exists(task_dir) and not os.listdir(task_dir):
+                os.rmdir(task_dir)
+        except Exception as e:
+            logger.warning(f"删除文件失败: {task.output_file}, 错误: {str(e)}")
+    
+    # 删除数据库记录
+    session.delete(task)
+    session.commit()
+    
+    logger.info(f"删除任务: {task_id}, 用户: {user.user_uuid}")
+    
+    return {"message": "任务删除成功"}
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)

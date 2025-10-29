@@ -1,0 +1,202 @@
+import os
+import pandas as pd
+import zipfile
+from typing import List, Dict, Any
+from datetime import datetime
+import json
+import re
+from loguru import logger
+
+class ExcelService:
+    
+    @staticmethod
+    def validate_filename(filename: str) -> bool:
+        """验证文件名是否包含特殊字符"""
+        invalid_chars = r'[<>:"/\\|?*]'
+        return not re.search(invalid_chars, filename)
+    
+    @staticmethod
+    def merge_excel_files(
+        file_paths: List[str], 
+        title_rows: int, 
+        task_id: str,
+        result_dir: str
+    ) -> str:
+        """
+        合并多个 Excel 文件
+        
+        Args:
+            file_paths: 文件路径列表
+            title_rows: 标题行数
+            task_id: 任务ID
+            result_dir: 结果目录
+            
+        Returns:
+            输出文件路径
+        """
+        if title_rows <= 0:
+            raise ValueError("标题行数必须大于0")
+        
+        logger.info(f"开始合并 Excel 文件，任务ID: {task_id}")
+        
+        # 读取所有文件
+        dataframes = []
+        file_names = []
+        title_df = None
+        
+        for file_path in file_paths:
+            file_name = os.path.basename(file_path)
+            file_names.append(os.path.splitext(file_name)[0])  # 去除扩展名
+            
+            # 读取文件
+            if file_path.endswith('.csv'):
+                df = pd.read_csv(file_path, encoding='utf-8')
+            else:
+                df = pd.read_excel(file_path)
+            
+            logger.info(f"读取文件: {file_name}, 行数: {len(df)}, 列数: {len(df.columns)}")
+            
+            # 提取标题行（第一个文件）
+            if title_df is None:
+                title_df = df.head(title_rows).copy()
+                logger.info(f"提取标题行: {title_rows} 行")
+            
+            # 获取数据行（跳过标题）
+            data_df = df.iloc[title_rows:].copy() if len(df) > title_rows else pd.DataFrame()
+            
+            # 添加来源文件列
+            if not data_df.empty:
+                data_df['来源文件'] = os.path.splitext(file_name)[0]
+                dataframes.append(data_df)
+        
+        if not dataframes:
+            raise ValueError("没有找到有效的数据行")
+        
+        # 合并所有数据
+        logger.info("开始合并数据...")
+        
+        # 获取所有列名
+        all_columns = set()
+        for df in dataframes:
+            all_columns.update(df.columns)
+        all_columns = list(all_columns)
+        
+        # 确保来源文件列在最后
+        if '来源文件' in all_columns:
+            all_columns.remove('来源文件')
+            all_columns.append('来源文件')
+        
+        # 统一列结构
+        aligned_dataframes = []
+        for df in dataframes:
+            aligned_df = pd.DataFrame(columns=all_columns)
+            for col in df.columns:
+                if col in aligned_df.columns:
+                    aligned_df[col] = df[col].values
+            aligned_dataframes.append(aligned_df)
+        
+        # 合并数据
+        merged_data = pd.concat(aligned_dataframes, ignore_index=True)
+        
+        # 为标题添加来源文件列
+        if '来源文件' not in title_df.columns:
+            title_df['来源文件'] = ''
+        
+        # 合并标题和数据
+        final_df = pd.concat([title_df, merged_data], ignore_index=True)
+        
+        # 保存结果
+        output_dir = os.path.join(result_dir, "merge", task_id)
+        os.makedirs(output_dir, exist_ok=True)
+        output_file = os.path.join(output_dir, f"{task_id}.xlsx")
+        
+        final_df.to_excel(output_file, index=False)
+        logger.info(f"合并完成，输出文件: {output_file}")
+        
+        return output_file
+    
+    @staticmethod
+    def split_excel_file(
+        file_path: str,
+        title_rows: int,
+        group_column: str,
+        task_id: str,
+        result_dir: str
+    ) -> str:
+        """
+        拆分 Excel 文件
+        
+        Args:
+            file_path: 输入文件路径
+            title_rows: 标题行数
+            group_column: 分组列名
+            task_id: 任务ID
+            result_dir: 结果目录
+            
+        Returns:
+            压缩文件路径
+        """
+        logger.info(f"开始拆分 Excel 文件，任务ID: {task_id}")
+        
+        # 读取文件
+        if file_path.endswith('.csv'):
+            df = pd.read_csv(file_path, encoding='utf-8')
+        else:
+            df = pd.read_excel(file_path)
+        
+        logger.info(f"读取文件: {os.path.basename(file_path)}, 行数: {len(df)}, 列数: {len(df.columns)}")
+        
+        if title_rows <= 0:
+            raise ValueError("标题行数必须大于0")
+        
+        if len(df) <= title_rows:
+            raise ValueError("文件数据行不足")
+        
+        # 提取标题和数据
+        title_df = df.head(title_rows)
+        data_df = df.iloc[title_rows:]
+        
+        # 检查分组列是否存在
+        if group_column not in data_df.columns:
+            raise ValueError(f"未找到分组列: {group_column}")
+        
+        # 按分组列分组
+        groups = data_df.groupby(data_df[group_column], dropna=False)
+        
+        # 创建输出目录
+        output_dir = os.path.join(result_dir, "split", task_id)
+        os.makedirs(output_dir, exist_ok=True)
+        
+        created_files = []
+        
+        for group_name, group_data in groups:
+            # 处理空值和特殊字符
+            if pd.isna(group_name) or group_name == '' or group_name is None:
+                filename = "未匹配.xlsx"
+            else:
+                group_name_str = str(group_name).strip()
+                # 检查特殊字符
+                if not ExcelService.validate_filename(group_name_str):
+                    raise ValueError(f"分组值包含特殊字符，无法作为文件名: {group_name_str}")
+                filename = f"{group_name_str}.xlsx"
+            
+            # 合并标题和数据
+            result_df = pd.concat([title_df, group_data], ignore_index=True)
+            
+            # 保存文件
+            file_path = os.path.join(output_dir, filename)
+            result_df.to_excel(file_path, index=False)
+            created_files.append(file_path)
+            
+            logger.info(f"创建文件: {filename}, 数据行数: {len(group_data)}")
+        
+        # 创建压缩包
+        zip_path = os.path.join(output_dir, f"{task_id}.zip")
+        with zipfile.ZipFile(zip_path, 'w') as zipf:
+            for file_path in created_files:
+                arcname = os.path.basename(file_path)
+                zipf.write(file_path, arcname)
+        
+        logger.info(f"拆分完成，创建了 {len(created_files)} 个文件，压缩包: {zip_path}")
+        
+        return zip_path

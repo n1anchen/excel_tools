@@ -1,0 +1,32 @@
+{
+  "app": {
+    "name": "Excel Tools",
+    "version": "1.0.0",
+    "host": "0.0.0.0",
+    "port": 8000,
+    "debug": true
+  },
+  "database": {
+    "use_mysql": false,
+    "sqlite_path": "excel_tools.db",
+    "mysql": {
+      "host": "localhost",
+      "port": 3306,
+      "username": "root",
+      "password": "password",
+      "database": "excel_tools"
+    }
+  },
+  "files": {
+    "temp_dir": "temp_files",
+    "result_dir": "result_files",
+    "max_file_size_mb": 100,
+    "allowed_extensions": [".xlsx", ".xls", ".csv"],
+    "cleanup_hours": 24
+  },
+  "security": {
+    "secret_key": "your-secret-key-change-this-in-production",
+    "algorithm": "HS256",
+    "access_token_expire_minutes": 30
+  }
+}
