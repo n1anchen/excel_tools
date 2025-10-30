@@ -146,7 +146,7 @@ class ExcelService:
         
         Args:
             file_path: 输入文件路径
-            title_rows: 标题行数
+            title_rows: 标题行数（Excel文件中作为表头的行数，这些行会被保留在每个拆分文件中，但不参与分组）
             group_column: 分组列名
             task_id: 任务ID
             result_dir: 结果目录
@@ -156,30 +156,72 @@ class ExcelService:
         """
         logger.info(f"开始拆分 Excel 文件，任务ID: {task_id}")
         
-        # 读取文件
+        if title_rows < 0:
+            raise ValueError("标题行数不能为负数")
+        
+        # 根据title_rows参数正确读取文件
         if file_path.endswith('.csv'):
-            df = pd.read_csv(file_path, encoding='utf-8')
+            if title_rows > 0:
+                # 如果有标题行，先用header=None读取所有行，然后手动分离
+                df_raw = pd.read_csv(file_path, encoding='utf-8', header=None)
+            else:
+                # 没有标题行，正常读取
+                df = pd.read_csv(file_path, encoding='utf-8')
         else:
-            df = pd.read_excel(file_path)
+            if title_rows > 0:
+                # 如果有标题行，先用header=None读取所有行，然后手动分离
+                df_raw = pd.read_excel(file_path, header=None)
+            else:
+                # 没有标题行，正常读取
+                df = pd.read_excel(file_path)
         
-        logger.info(f"读取文件: {os.path.basename(file_path)}, 行数: {len(df)}, 列数: {len(df.columns)}")
+        # 处理有标题行的情况
+        if title_rows > 0:
+            if len(df_raw) <= title_rows:
+                raise ValueError(f"文件总行数({len(df_raw)})不能小于等于标题行数({title_rows})，没有数据行可供分组")
+            
+            # 提取标题行
+            title_rows_data = df_raw.head(title_rows)
+            
+            # 提取数据行并设置正确的列名
+            data_rows = df_raw.iloc[title_rows:].copy()
+            if title_rows == 1:
+                # 如果只有1行标题，使用第1行作为列名
+                data_rows.columns = df_raw.iloc[0].tolist()
+            else:
+                # 如果有多行标题，使用最后一行作为列名，或者生成默认列名
+                try:
+                    data_rows.columns = df_raw.iloc[title_rows-1].tolist()
+                except:
+                    # 如果设置列名失败，使用默认列名
+                    data_rows.columns = [f'列{i+1}' for i in range(len(data_rows.columns))]
+            
+            df = data_rows
+            logger.info(f"读取文件: {os.path.basename(file_path)}, 标题行数: {title_rows}, 数据行数: {len(df)}, 列数: {len(df.columns)}")
+        else:
+            logger.info(f"读取文件: {os.path.basename(file_path)}, 行数: {len(df)}, 列数: {len(df.columns)}")
         
-        if title_rows <= 0:
-            raise ValueError("标题行数必须大于0")
-        
-        if len(df) <= title_rows:
-            raise ValueError("文件数据行不足")
-        
-        # 提取标题和数据
-        title_df = df.head(title_rows)
-        data_df = df.iloc[title_rows:]
+        if len(df) == 0:
+            raise ValueError("没有数据行可供分组")
         
         # 检查分组列是否存在
-        if group_column not in data_df.columns:
+        if group_column not in df.columns:
             raise ValueError(f"未找到分组列: {group_column}")
         
+        # 准备数据和标题
+        data_df = df.copy()
+        data_df.reset_index(drop=True, inplace=True)
+        
+        # 如果有标题行，我们需要在每个拆分文件中重新创建标题
+        if title_rows > 0:
+            # 重新构造标题行DataFrame，使用正确的列名但不包含实际数据
+            title_df = title_rows_data.copy()
+        else:
+            # 没有标题行
+            title_df = None
+        
         # 按分组列分组
-        groups = data_df.groupby(data_df[group_column], dropna=False)
+        groups = data_df.groupby(group_column, dropna=False)
         
         # 创建输出目录
         output_dir = os.path.join(result_dir, "split", task_id)
@@ -198,15 +240,27 @@ class ExcelService:
                     raise ValueError(f"分组值包含特殊字符，无法作为文件名: {group_name_str}")
                 filename = f"{group_name_str}.xlsx"
             
-            # 合并标题和数据
-            result_df = pd.concat([title_df, group_data], ignore_index=True)
+            # 确保 group_data 是一个独立的副本并重置索引
+            group_data_clean = group_data.copy().reset_index(drop=True)
             
             # 保存文件
-            file_path = os.path.join(output_dir, filename)
-            result_df.to_excel(file_path, index=False)
-            created_files.append(file_path)
+            output_file_path = os.path.join(output_dir, filename)
             
-            logger.info(f"创建文件: {filename}, 数据行数: {len(group_data)}")
+            if title_rows > 0:
+                # 有标题行的情况：需要手动写入，先写标题行，再写数据
+                with pd.ExcelWriter(output_file_path, engine='openpyxl') as writer:
+                    # 写入标题行（不包含pandas的列名）
+                    title_df.to_excel(writer, index=False, header=False)
+                    
+                    # 在标题行后面写入数据（从title_rows行开始）
+                    group_data_clean.to_excel(writer, index=False, header=False, startrow=title_rows)
+            else:
+                # 没有标题行，直接保存数据
+                group_data_clean.to_excel(output_file_path, index=False)
+            
+            created_files.append(output_file_path)
+            
+            logger.info(f"创建文件: {filename}, 数据行数: {len(group_data_clean)}")
         
         # 创建压缩包
         zip_path = os.path.join(output_dir, f"{task_id}.zip")
