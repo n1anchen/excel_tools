@@ -56,7 +56,7 @@ async def cleanup_task():
         try:
             # 等待 24 小时
             await asyncio.sleep(24 * 60 * 60)
-            
+
             # 执行清理
             logger.info("开始执行定期文件清理...")
             stats = CleanupService.cleanup_all(temp_days=7, result_days=30)
@@ -67,7 +67,7 @@ async def cleanup_task():
 @app.on_event("startup")
 async def on_startup():
     create_db_and_tables()
-    
+
     # 启动时执行一次清理
     try:
         logger.info("启动时执行文件清理...")
@@ -75,10 +75,10 @@ async def on_startup():
         logger.info(f"启动清理完成: {stats}")
     except Exception as e:
         logger.error(f"启动清理失败: {str(e)}")
-    
+
     # 启动后台清理任务
     asyncio.create_task(cleanup_task())
-    
+
     logger.info("Excel 处理工具启动成功")
 
 def get_current_user(
@@ -101,12 +101,36 @@ async def read_root():
     return {"message": "Excel 处理工具 API"}
 
 @app.get("/api/user/info")
-async def get_user_info(user: User = Depends(get_current_user)):
+async def get_user_info(
+    request: Request,
+    user: User = Depends(get_current_user)
+):
     """获取用户信息"""
+    # 获取客户端IP
+    client_ip = request.client.host if request.client else "未知"
+
+    # 尝试从代理头中获取真实IP
+    forwarded_for = request.headers.get("X-Forwarded-For")
+    if forwarded_for:
+        client_ip = forwarded_for.split(",")[0].strip()
+
+    real_ip = request.headers.get("X-Real-IP")
+    if real_ip:
+        client_ip = real_ip
+
+    # 获取Session ID (从request.session中获取，这是SessionMiddleware存储的位置)
+    session_id = request.session.get("session_id", "未设置")
+    
+    # 如果session中没有session_id，尝试从用户数据库记录中获取
+    if session_id == "未设置" and user.session_id:
+        session_id = user.session_id
+
     return {
         "user_id": user.user_uuid,
         "created_at": user.created_at,
-        "last_active": user.last_active
+        "last_active": user.last_active,
+        "client_ip": client_ip,
+        "session_id": session_id[:16] if len(session_id) > 16 else session_id  # 只显示前16位
     }
 
 @app.get("/api/user/tasks")
@@ -116,7 +140,7 @@ async def get_user_tasks(
 ):
     """获取用户任务列表"""
     tasks = session.query(Task).filter(Task.user_id == user.id).order_by(Task.created_at.desc()).all()
-    
+
     task_list = []
     for task in tasks:
         task_info = {
@@ -127,7 +151,7 @@ async def get_user_tasks(
             "completed_at": task.completed_at,
             "error_message": task.error_message,
         }
-        
+
         # 提取原始文件名
         try:
             input_files = json.loads(task.input_files)
@@ -143,7 +167,7 @@ async def get_user_tasks(
                     original_filenames.append(original_name)
                 else:
                     original_filenames.append(filename)
-            
+
             # 如果是单个文件，直接使用第一个文件名；如果是多个文件，用逗号连接
             if len(original_filenames) == 1:
                 task_info["original_filename"] = original_filenames[0]
@@ -153,16 +177,16 @@ async def get_user_tasks(
                 task_info["original_filename"] = None
         except (json.JSONDecodeError, IndexError):
             task_info["original_filename"] = None
-        
+
         # 检查输出文件是否存在
         if task.output_file and os.path.exists(task.output_file):
             task_info["download_available"] = True
             task_info["file_size"] = os.path.getsize(task.output_file)
         else:
             task_info["download_available"] = False
-            
+
         task_list.append(task_info)
-    
+
     return {"tasks": task_list}
 
 @app.post("/api/upload")
@@ -172,45 +196,45 @@ async def upload_files(
 ):
     """上传文件"""
     uploaded_files = []
-    
+
     for file in files:
         # 验证文件格式
         if not file.filename.lower().endswith(('.xlsx', '.xls', '.csv')):
             raise HTTPException(status_code=400, detail=f"不支持的文件格式: {file.filename}")
-        
+
         # 验证文件大小
         # 读取文件内容来检查大小
         file_content = await file.read()
         file_size = len(file_content)
-        
+
         if file_size > MAX_FILE_SIZE:
             raise HTTPException(
-                status_code=400, 
+                status_code=400,
                 detail=f"文件过大: {file.filename} ({file_size / 1024 / 1024:.2f}MB)，最大支持 {MAX_FILE_SIZE_MB}MB"
             )
-        
+
         # 重置文件指针
         await file.seek(0)
-        
+
         # 生成唯一文件名，保留原始文件名信息
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         # 使用特殊分隔符将原始文件名编码到临时文件名中
         safe_original_name = file.filename.replace(".", "_DOT_").replace(" ", "_SPACE_")
         filename = f"{user.user_uuid}_{timestamp}_ORIG_{safe_original_name}"
         file_path = os.path.join("temp_files", filename)
-        
+
         # 保存文件（使用已读取的内容）
         with open(file_path, "wb") as buffer:
             buffer.write(file_content)
-        
+
         uploaded_files.append({
             "original_name": file.filename,
             "saved_path": file_path,
             "size": file_size
         })
-        
+
         logger.info(f"用户 {user.user_uuid} 上传文件: {file.filename} ({file_size / 1024 / 1024:.2f}MB) -> {filename}")
-    
+
     return {"files": uploaded_files}
 
 @app.post("/api/merge")
@@ -226,10 +250,10 @@ async def merge_excel(
         paths = json.loads(file_paths)
         if not paths:
             raise HTTPException(status_code=400, detail="未选择文件")
-        
+
         # 生成任务ID
         task_id = generate_task_id()
-        
+
         # 创建任务记录
         task = Task(
             task_id=task_id,
@@ -242,30 +266,30 @@ async def merge_excel(
         )
         session.add(task)
         session.commit()
-        
+
         logger.info(f"开始合并任务: {task_id}, 用户: {user.user_uuid}")
-        
+
         try:
             # 执行合并
             output_file = ExcelService.merge_excel_files(
                 paths, title_rows, task_id, "result_files"
             )
-            
+
             # 更新任务状态
             task.status = TaskStatus.COMPLETED
             task.output_file = output_file
             task.completed_at = datetime.now()
             session.add(task)
             session.commit()
-            
+
             logger.info(f"合并任务完成: {task_id}")
-            
+
             return {
                 "task_id": task_id,
                 "status": "completed",
                 "download_url": f"/api/download/{task_id}"
             }
-            
+
         except Exception as e:
             # 更新任务状态为失败
             task.status = TaskStatus.FAILED
@@ -273,10 +297,10 @@ async def merge_excel(
             task.completed_at = datetime.now()
             session.add(task)
             session.commit()
-            
+
             logger.error(f"合并任务失败: {task_id}, 错误: {str(e)}")
             raise HTTPException(status_code=500, detail=f"合并失败: {str(e)}")
-            
+
     except json.JSONDecodeError:
         raise HTTPException(status_code=400, detail="文件路径格式错误")
 
@@ -290,17 +314,17 @@ async def preview_headers(
     try:
         if not file_path or not os.path.exists(file_path):
             raise HTTPException(status_code=400, detail="文件不存在")
-        
+
         # 提取标题行
         headers = ExcelService.extract_headers(file_path, title_rows)
-        
+
         logger.info(f"预览标题行成功，用户: {user.user_uuid}, 文件: {file_path}")
-        
+
         return {
             "headers": headers,
             "count": len(headers)
         }
-        
+
     except ValueError as e:
         logger.error(f"预览标题行失败: {str(e)}")
         raise HTTPException(status_code=400, detail=str(e))
@@ -320,10 +344,10 @@ async def split_excel(
     try:
         if not file_path:
             raise HTTPException(status_code=400, detail="未选择文件")
-        
+
         # 生成任务ID
         task_id = generate_task_id()
-        
+
         # 创建任务记录
         task = Task(
             task_id=task_id,
@@ -337,30 +361,30 @@ async def split_excel(
         )
         session.add(task)
         session.commit()
-        
+
         logger.info(f"开始拆分任务: {task_id}, 用户: {user.user_uuid}")
-        
+
         try:
             # 执行拆分
             output_file = ExcelService.split_excel_file(
                 file_path, title_rows, group_column, task_id, "result_files"
             )
-            
+
             # 更新任务状态
             task.status = TaskStatus.COMPLETED
             task.output_file = output_file
             task.completed_at = datetime.now()
             session.add(task)
             session.commit()
-            
+
             logger.info(f"拆分任务完成: {task_id}")
-            
+
             return {
                 "task_id": task_id,
                 "status": "completed",
                 "download_url": f"/api/download/{task_id}"
             }
-            
+
         except Exception as e:
             # 更新任务状态为失败
             task.status = TaskStatus.FAILED
@@ -368,10 +392,10 @@ async def split_excel(
             task.completed_at = datetime.now()
             session.add(task)
             session.commit()
-            
+
             logger.error(f"拆分任务失败: {task_id}, 错误: {str(e)}")
             raise HTTPException(status_code=500, detail=f"拆分失败: {str(e)}")
-            
+
     except Exception as e:
         if "HTTPException" not in str(type(e)):
             logger.error(f"拆分任务异常: {str(e)}")
@@ -390,18 +414,18 @@ async def download_file(
         Task.task_id == task_id,
         Task.user_id == user.id
     ).first()
-    
+
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
-    
+
     if task.status != TaskStatus.COMPLETED:
         raise HTTPException(status_code=400, detail="任务未完成")
-    
+
     if not task.output_file or not os.path.exists(task.output_file):
         raise HTTPException(status_code=404, detail="文件不存在")
-    
+
     filename = os.path.basename(task.output_file)
-    
+
     # 根据文件类型设置正确的 MIME 类型
     if filename.endswith('.zip'):
         media_type = 'application/zip'
@@ -409,7 +433,7 @@ async def download_file(
         media_type = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
     else:
         media_type = 'application/octet-stream'
-    
+
     # 添加额外的响应头来确保正确的文件类型识别
     headers = {
         'Content-Disposition': f'attachment; filename="{filename}"',
@@ -417,7 +441,7 @@ async def download_file(
         'Pragma': 'no-cache',
         'Expires': '0'
     }
-    
+
     return FileResponse(
         path=task.output_file,
         filename=filename,
@@ -436,10 +460,10 @@ async def delete_task(
         Task.task_id == task_id,
         Task.user_id == user.id
     ).first()
-    
+
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
-    
+
     # 删除输出文件
     if task.output_file and os.path.exists(task.output_file):
         try:
@@ -451,13 +475,13 @@ async def delete_task(
                 os.rmdir(task_dir)
         except Exception as e:
             logger.warning(f"删除文件失败: {task.output_file}, 错误: {str(e)}")
-    
+
     # 删除数据库记录
     session.delete(task)
     session.commit()
-    
+
     logger.info(f"删除任务: {task_id}, 用户: {user.user_uuid}")
-    
+
     return {"message": "任务删除成功"}
 
 @app.delete("/api/user/tasks/all")
@@ -467,10 +491,10 @@ async def delete_all_tasks(
 ):
     """清空用户所有历史任务"""
     tasks = session.query(Task).filter(Task.user_id == user.id).all()
-    
+
     if not tasks:
         return {"message": "没有需要删除的任务", "deleted_count": 0}
-    
+
     deleted_count = 0
     for task in tasks:
         # 删除输出文件
@@ -482,15 +506,15 @@ async def delete_all_tasks(
                     os.rmdir(task_dir)
             except Exception as e:
                 logger.warning(f"删除文件失败: {task.output_file}, 错误: {str(e)}")
-        
+
         # 删除数据库记录
         session.delete(task)
         deleted_count += 1
-    
+
     session.commit()
-    
+
     logger.info(f"清空所有任务: 用户 {user.user_uuid}, 删除 {deleted_count} 个任务")
-    
+
     return {"message": f"已删除 {deleted_count} 个任务", "deleted_count": deleted_count}
 
 @app.delete("/api/user/tasks/failed")
@@ -503,10 +527,10 @@ async def delete_failed_tasks(
         Task.user_id == user.id,
         Task.status == TaskStatus.FAILED
     ).all()
-    
+
     if not tasks:
         return {"message": "没有失败的任务", "deleted_count": 0}
-    
+
     deleted_count = 0
     for task in tasks:
         # 删除输出文件（虽然失败任务一般没有输出文件）
@@ -518,15 +542,15 @@ async def delete_failed_tasks(
                     os.rmdir(task_dir)
             except Exception as e:
                 logger.warning(f"删除文件失败: {task.output_file}, 错误: {str(e)}")
-        
+
         # 删除数据库记录
         session.delete(task)
         deleted_count += 1
-    
+
     session.commit()
-    
+
     logger.info(f"清空失败任务: 用户 {user.user_uuid}, 删除 {deleted_count} 个任务")
-    
+
     return {"message": f"已删除 {deleted_count} 个失败任务", "deleted_count": deleted_count}
 
 @app.post("/api/admin/cleanup")
@@ -536,7 +560,7 @@ async def manual_cleanup(
 ):
     """
     手动触发文件清理（管理员功能）
-    
+
     Args:
         temp_days: 临时文件保留天数
         result_days: 结果文件保留天数

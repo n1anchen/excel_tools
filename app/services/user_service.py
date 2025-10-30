@@ -15,7 +15,16 @@ class UserService:
         基于 user_uuid、session 或 IP 进行用户识别
         """
         client_ip = request.client.host if request.client else "unknown"
-        session_id = request.session.get("session_id") if hasattr(request, "session") else None
+        
+        # 获取或生成 session_id
+        session_id = None
+        if hasattr(request, "session"):
+            session_id = request.session.get("session_id")
+            # 如果session中没有session_id，生成一个新的
+            if not session_id:
+                session_id = str(uuid.uuid4())
+                request.session["session_id"] = session_id
+                logger.info(f"Generated new session_id: {session_id}")
         
         user = None
         
