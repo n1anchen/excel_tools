@@ -11,14 +11,20 @@ import json
 from datetime import datetime
 import shutil
 from loguru import logger
+import asyncio
 
 from .models import get_session, create_db_and_tables
 from .models.database import User, Task, TaskType, TaskStatus
 from .services.user_service import UserService
 from .services.excel_service import ExcelService
+from .services.cleanup_service import CleanupService
 
 # 配置日志
 logger.add("logs/excel_tools.log", rotation="1 day", retention="30 days", level="INFO")
+
+# 配置常量
+MAX_FILE_SIZE = 100 * 1024 * 1024  # 100MB
+MAX_FILE_SIZE_MB = 100
 
 app = FastAPI(title="Excel 处理工具", description="Excel 文件合并与拆分工具", version="1.0.0")
 
@@ -43,9 +49,36 @@ os.makedirs("result_files/merge", exist_ok=True)
 os.makedirs("result_files/split", exist_ok=True)
 os.makedirs("logs", exist_ok=True)
 
+# 后台清理任务
+async def cleanup_task():
+    """后台定期清理过期文件"""
+    while True:
+        try:
+            # 等待 24 小时
+            await asyncio.sleep(24 * 60 * 60)
+            
+            # 执行清理
+            logger.info("开始执行定期文件清理...")
+            stats = CleanupService.cleanup_all(temp_days=7, result_days=30)
+            logger.info(f"定期清理完成: {stats}")
+        except Exception as e:
+            logger.error(f"定期清理任务异常: {str(e)}")
+
 @app.on_event("startup")
-def on_startup():
+async def on_startup():
     create_db_and_tables()
+    
+    # 启动时执行一次清理
+    try:
+        logger.info("启动时执行文件清理...")
+        stats = CleanupService.cleanup_all(temp_days=7, result_days=30)
+        logger.info(f"启动清理完成: {stats}")
+    except Exception as e:
+        logger.error(f"启动清理失败: {str(e)}")
+    
+    # 启动后台清理任务
+    asyncio.create_task(cleanup_task())
+    
     logger.info("Excel 处理工具启动成功")
 
 def get_current_user(
@@ -145,6 +178,20 @@ async def upload_files(
         if not file.filename.lower().endswith(('.xlsx', '.xls', '.csv')):
             raise HTTPException(status_code=400, detail=f"不支持的文件格式: {file.filename}")
         
+        # 验证文件大小
+        # 读取文件内容来检查大小
+        file_content = await file.read()
+        file_size = len(file_content)
+        
+        if file_size > MAX_FILE_SIZE:
+            raise HTTPException(
+                status_code=400, 
+                detail=f"文件过大: {file.filename} ({file_size / 1024 / 1024:.2f}MB)，最大支持 {MAX_FILE_SIZE_MB}MB"
+            )
+        
+        # 重置文件指针
+        await file.seek(0)
+        
         # 生成唯一文件名，保留原始文件名信息
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         # 使用特殊分隔符将原始文件名编码到临时文件名中
@@ -152,17 +199,17 @@ async def upload_files(
         filename = f"{user.user_uuid}_{timestamp}_ORIG_{safe_original_name}"
         file_path = os.path.join("temp_files", filename)
         
-        # 保存文件
+        # 保存文件（使用已读取的内容）
         with open(file_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+            buffer.write(file_content)
         
         uploaded_files.append({
             "original_name": file.filename,
             "saved_path": file_path,
-            "size": os.path.getsize(file_path)
+            "size": file_size
         })
         
-        logger.info(f"用户 {user.user_uuid} 上传文件: {file.filename} -> {filename}")
+        logger.info(f"用户 {user.user_uuid} 上传文件: {file.filename} ({file_size / 1024 / 1024:.2f}MB) -> {filename}")
     
     return {"files": uploaded_files}
 
@@ -412,6 +459,28 @@ async def delete_task(
     logger.info(f"删除任务: {task_id}, 用户: {user.user_uuid}")
     
     return {"message": "任务删除成功"}
+
+@app.post("/api/admin/cleanup")
+async def manual_cleanup(
+    temp_days: int = 7,
+    result_days: int = 30
+):
+    """
+    手动触发文件清理（管理员功能）
+    
+    Args:
+        temp_days: 临时文件保留天数
+        result_days: 结果文件保留天数
+    """
+    try:
+        stats = CleanupService.cleanup_all(temp_days=temp_days, result_days=result_days)
+        return {
+            "message": "清理完成",
+            "stats": stats
+        }
+    except Exception as e:
+        logger.error(f"手动清理失败: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"清理失败: {str(e)}")
 
 if __name__ == "__main__":
     import uvicorn
