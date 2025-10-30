@@ -233,6 +233,34 @@ async def merge_excel(
     except json.JSONDecodeError:
         raise HTTPException(status_code=400, detail="文件路径格式错误")
 
+@app.post("/api/split/preview-headers")
+async def preview_headers(
+    file_path: str = Form(...),
+    title_rows: int = Form(...),
+    user: User = Depends(get_current_user)
+):
+    """预览 Excel 文件的标题行列名"""
+    try:
+        if not file_path or not os.path.exists(file_path):
+            raise HTTPException(status_code=400, detail="文件不存在")
+        
+        # 提取标题行
+        headers = ExcelService.extract_headers(file_path, title_rows)
+        
+        logger.info(f"预览标题行成功，用户: {user.user_uuid}, 文件: {file_path}")
+        
+        return {
+            "headers": headers,
+            "count": len(headers)
+        }
+        
+    except ValueError as e:
+        logger.error(f"预览标题行失败: {str(e)}")
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"预览标题行异常: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"处理失败: {str(e)}")
+
 @app.post("/api/split")
 async def split_excel(
     title_rows: int = Form(...),

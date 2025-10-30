@@ -15,6 +15,52 @@ import copy
 class ExcelService:
     
     @staticmethod
+    def extract_headers(file_path: str, title_rows: int) -> List[str]:
+        """
+        从 Excel 文件中提取标题行的列名
+        
+        Args:
+            file_path: 文件路径
+            title_rows: 标题行数
+            
+        Returns:
+            列名列表
+        """
+        logger.info(f"提取标题行，文件: {file_path}, 标题行数: {title_rows}")
+        
+        if title_rows <= 0:
+            raise ValueError("标题行数必须大于0")
+        
+        try:
+            # 读取文件
+            if file_path.endswith('.csv'):
+                df_raw = pd.read_csv(file_path, encoding='utf-8', header=None)
+            else:
+                df_raw = pd.read_excel(file_path, header=None)
+            
+            if len(df_raw) < title_rows:
+                raise ValueError(f"文件总行数({len(df_raw)})小于标题行数({title_rows})")
+            
+            # 提取最后一行标题作为列名
+            header_row = df_raw.iloc[title_rows - 1]
+            
+            # 转换为字符串列表，过滤空值
+            headers = []
+            for i, val in enumerate(header_row):
+                if pd.notna(val) and str(val).strip():
+                    headers.append(str(val).strip())
+                else:
+                    # 如果列名为空，使用列索引作为默认名称
+                    headers.append(f"列{i+1}")
+            
+            logger.info(f"提取到 {len(headers)} 个列名: {headers}")
+            return headers
+            
+        except Exception as e:
+            logger.error(f"提取标题行失败: {str(e)}")
+            raise ValueError(f"提取标题行失败: {str(e)}")
+    
+    @staticmethod
     def copy_cell_format(source_cell, target_cell):
         """复制单元格格式"""
         if source_cell.has_style:
