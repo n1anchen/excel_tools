@@ -6,8 +6,123 @@ from datetime import datetime
 import json
 import re
 from loguru import logger
+from openpyxl import load_workbook, Workbook
+from openpyxl.utils.dataframe import dataframe_to_rows
+from openpyxl.styles import Font, Border, Side, Alignment, PatternFill
+from openpyxl.worksheet.merge import MergedCellRange
+import copy
 
 class ExcelService:
+    
+    @staticmethod
+    def copy_cell_format(source_cell, target_cell):
+        """复制单元格格式"""
+        if source_cell.has_style:
+            # 复制字体
+            if source_cell.font:
+                target_cell.font = Font(
+                    name=source_cell.font.name,
+                    size=source_cell.font.size,
+                    bold=source_cell.font.bold,
+                    italic=source_cell.font.italic,
+                    vertAlign=source_cell.font.vertAlign,
+                    underline=source_cell.font.underline,
+                    strike=source_cell.font.strike,
+                    color=source_cell.font.color
+                )
+            
+            # 复制边框
+            if source_cell.border:
+                target_cell.border = Border(
+                    left=source_cell.border.left,
+                    right=source_cell.border.right,
+                    top=source_cell.border.top,
+                    bottom=source_cell.border.bottom,
+                    diagonal=source_cell.border.diagonal,
+                    diagonal_direction=source_cell.border.diagonal_direction,
+                    outline=source_cell.border.outline,
+                    diagonalUp=source_cell.border.diagonalUp,
+                    diagonalDown=source_cell.border.diagonalDown
+                )
+            
+            # 复制填充
+            if source_cell.fill:
+                target_cell.fill = PatternFill(
+                    fill_type=source_cell.fill.fill_type,
+                    start_color=source_cell.fill.start_color,
+                    end_color=source_cell.fill.end_color
+                )
+            
+            # 复制对齐
+            if source_cell.alignment:
+                target_cell.alignment = Alignment(
+                    horizontal=source_cell.alignment.horizontal,
+                    vertical=source_cell.alignment.vertical,
+                    text_rotation=source_cell.alignment.text_rotation,
+                    wrap_text=source_cell.alignment.wrap_text,
+                    shrink_to_fit=source_cell.alignment.shrink_to_fit,
+                    indent=source_cell.alignment.indent
+                )
+            
+            # 复制数字格式
+            target_cell.number_format = source_cell.number_format
+    
+    @staticmethod
+    def copy_title_rows_with_format(source_wb_path: str, target_ws, title_rows: int):
+        """
+        复制标题行及其格式到目标工作表
+        
+        Args:
+            source_wb_path: 源文件路径
+            target_ws: 目标工作表
+            title_rows: 标题行数
+        """
+        try:
+            source_wb = load_workbook(source_wb_path, data_only=False)
+            source_ws = source_wb.active
+            
+            # 复制标题行的数据和格式
+            for row_idx in range(1, title_rows + 1):
+                for col_idx in range(1, source_ws.max_column + 1):
+                    source_cell = source_ws.cell(row=row_idx, column=col_idx)
+                    target_cell = target_ws.cell(row=row_idx, column=col_idx)
+                    
+                    # 复制值
+                    target_cell.value = source_cell.value
+                    
+                    # 复制格式
+                    ExcelService.copy_cell_format(source_cell, target_cell)
+            
+            # 复制合并单元格
+            for merged_range in source_ws.merged_cells.ranges:
+                # 只复制在标题行范围内的合并单元格
+                if merged_range.min_row <= title_rows:
+                    # 如果合并单元格跨越了标题行边界，需要调整范围
+                    if merged_range.max_row > title_rows:
+                        # 创建一个新的合并范围，只包含标题行部分
+                        new_range = MergedCellRange(
+                            min_col=merged_range.min_col,
+                            min_row=merged_range.min_row,
+                            max_col=merged_range.max_col,
+                            max_row=title_rows
+                        )
+                        target_ws.merge_cells(str(new_range))
+                    else:
+                        # 完全在标题行范围内，直接复制
+                        target_ws.merge_cells(str(merged_range))
+            
+            # 复制行高
+            for row_idx in range(1, title_rows + 1):
+                if source_ws.row_dimensions[row_idx].height:
+                    target_ws.row_dimensions[row_idx].height = source_ws.row_dimensions[row_idx].height
+            
+            # 复制列宽
+            for col_letter in source_ws.column_dimensions:
+                if source_ws.column_dimensions[col_letter].width:
+                    target_ws.column_dimensions[col_letter].width = source_ws.column_dimensions[col_letter].width
+                    
+        except Exception as e:
+            logger.warning(f"复制格式时发生错误: {str(e)}")
     
     @staticmethod
     def validate_filename(filename: str) -> bool:
@@ -247,13 +362,20 @@ class ExcelService:
             output_file_path = os.path.join(output_dir, filename)
             
             if title_rows > 0:
-                # 有标题行的情况：需要手动写入，先写标题行，再写数据
-                with pd.ExcelWriter(output_file_path, engine='openpyxl') as writer:
-                    # 写入标题行（不包含pandas的列名）
-                    title_df.to_excel(writer, index=False, header=False)
-                    
-                    # 在标题行后面写入数据（从title_rows行开始）
-                    group_data_clean.to_excel(writer, index=False, header=False, startrow=title_rows)
+                # 有标题行的情况：使用openpyxl保留格式
+                wb = Workbook()
+                ws = wb.active
+                
+                # 首先复制标题行及其格式
+                ExcelService.copy_title_rows_with_format(file_path, ws, title_rows)
+                
+                # 然后添加数据行
+                data_start_row = title_rows + 1
+                for r_idx, row in enumerate(dataframe_to_rows(group_data_clean, index=False, header=False), start=data_start_row):
+                    for c_idx, value in enumerate(row, start=1):
+                        ws.cell(row=r_idx, column=c_idx, value=value)
+                
+                wb.save(output_file_path)
             else:
                 # 没有标题行，直接保存数据
                 group_data_clean.to_excel(output_file_path, index=False)
