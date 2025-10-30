@@ -460,6 +460,75 @@ async def delete_task(
     
     return {"message": "任务删除成功"}
 
+@app.delete("/api/user/tasks/all")
+async def delete_all_tasks(
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session)
+):
+    """清空用户所有历史任务"""
+    tasks = session.query(Task).filter(Task.user_id == user.id).all()
+    
+    if not tasks:
+        return {"message": "没有需要删除的任务", "deleted_count": 0}
+    
+    deleted_count = 0
+    for task in tasks:
+        # 删除输出文件
+        if task.output_file and os.path.exists(task.output_file):
+            try:
+                os.remove(task.output_file)
+                task_dir = os.path.dirname(task.output_file)
+                if os.path.exists(task_dir) and not os.listdir(task_dir):
+                    os.rmdir(task_dir)
+            except Exception as e:
+                logger.warning(f"删除文件失败: {task.output_file}, 错误: {str(e)}")
+        
+        # 删除数据库记录
+        session.delete(task)
+        deleted_count += 1
+    
+    session.commit()
+    
+    logger.info(f"清空所有任务: 用户 {user.user_uuid}, 删除 {deleted_count} 个任务")
+    
+    return {"message": f"已删除 {deleted_count} 个任务", "deleted_count": deleted_count}
+
+@app.delete("/api/user/tasks/failed")
+async def delete_failed_tasks(
+    user: User = Depends(get_current_user),
+    session: Session = Depends(get_session)
+):
+    """清空用户失败的任务"""
+    tasks = session.query(Task).filter(
+        Task.user_id == user.id,
+        Task.status == TaskStatus.FAILED
+    ).all()
+    
+    if not tasks:
+        return {"message": "没有失败的任务", "deleted_count": 0}
+    
+    deleted_count = 0
+    for task in tasks:
+        # 删除输出文件（虽然失败任务一般没有输出文件）
+        if task.output_file and os.path.exists(task.output_file):
+            try:
+                os.remove(task.output_file)
+                task_dir = os.path.dirname(task.output_file)
+                if os.path.exists(task_dir) and not os.listdir(task_dir):
+                    os.rmdir(task_dir)
+            except Exception as e:
+                logger.warning(f"删除文件失败: {task.output_file}, 错误: {str(e)}")
+        
+        # 删除数据库记录
+        session.delete(task)
+        deleted_count += 1
+    
+    session.commit()
+    
+    logger.info(f"清空失败任务: 用户 {user.user_uuid}, 删除 {deleted_count} 个任务")
+    
+    return {"message": f"已删除 {deleted_count} 个失败任务", "deleted_count": deleted_count}
+
 @app.post("/api/admin/cleanup")
 async def manual_cleanup(
     temp_days: int = 7,
