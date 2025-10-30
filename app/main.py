@@ -95,6 +95,32 @@ async def get_user_tasks(
             "error_message": task.error_message,
         }
         
+        # 提取原始文件名
+        try:
+            input_files = json.loads(task.input_files)
+            original_filenames = []
+            for file_path in input_files:
+                # 从文件路径中提取原始文件名
+                filename = os.path.basename(file_path)
+                if "_ORIG_" in filename:
+                    # 提取 ORIG_ 后面的部分
+                    original_part = filename.split("_ORIG_", 1)[1]
+                    # 还原原始文件名（将 _DOT_ 和 _SPACE_ 替换回来）
+                    original_name = original_part.replace("_DOT_", ".").replace("_SPACE_", " ")
+                    original_filenames.append(original_name)
+                else:
+                    original_filenames.append(filename)
+            
+            # 如果是单个文件，直接使用第一个文件名；如果是多个文件，用逗号连接
+            if len(original_filenames) == 1:
+                task_info["original_filename"] = original_filenames[0]
+            elif len(original_filenames) > 1:
+                task_info["original_filename"] = ", ".join(original_filenames)
+            else:
+                task_info["original_filename"] = None
+        except (json.JSONDecodeError, IndexError):
+            task_info["original_filename"] = None
+        
         # 检查输出文件是否存在
         if task.output_file and os.path.exists(task.output_file):
             task_info["download_available"] = True
