@@ -18,6 +18,9 @@ class ExcelService:
     def extract_headers(file_path: str, title_rows: int) -> List[str]:
         """
         从 Excel 文件中提取标题行的列名
+        根据文件格式选择处理方案：
+        - xlsx文件：尝试使用openpyxl读取所有标题行信息，失败时回落到pandas
+        - 其他格式：使用pandas，只取最后一行标题作为列名
         
         Args:
             file_path: 文件路径
@@ -31,6 +34,42 @@ class ExcelService:
         if title_rows <= 0:
             raise ValueError("标题行数必须大于0")
         
+        file_ext = os.path.splitext(file_path)[1].lower()
+        
+        # 仅当文件格式为xlsx时尝试使用openpyxl方案
+        if file_ext == '.xlsx':
+            logger.info("尝试使用openpyxl方案提取标题行")
+            try:
+                from openpyxl import load_workbook
+                wb = load_workbook(file_path, data_only=True)
+                ws = wb.active
+                
+                # 检查文件行数
+                if ws.max_row < title_rows:
+                    raise ValueError(f"文件总行数({ws.max_row})小于标题行数({title_rows})")
+                
+                # openpyxl方案：提取最后一行标题作为列名（与pandas保持一致的接口）
+                # 但内部能够访问所有标题行的完整信息
+                header_row_idx = title_rows  # openpyxl是1-based索引
+                headers = []
+                
+                for col_idx in range(1, ws.max_column + 1):
+                    cell_value = ws.cell(row=header_row_idx, column=col_idx).value
+                    if cell_value is not None and str(cell_value).strip():
+                        headers.append(str(cell_value).strip())
+                    else:
+                        # 如果列名为空，使用列索引作为默认名称
+                        headers.append(f"列{col_idx}")
+                
+                logger.info(f"openpyxl方案提取到 {len(headers)} 个列名: {headers}")
+                return headers
+                
+            except Exception as e:
+                logger.warning(f"openpyxl方案失败，回落到pandas方案: {str(e)}")
+        else:
+            logger.info(f"文件格式为{file_ext}，使用pandas方案提取标题行")
+        
+        # pandas方案（默认方案或回落方案）
         try:
             # 读取文件
             if file_path.endswith('.csv'):
@@ -41,7 +80,7 @@ class ExcelService:
             if len(df_raw) < title_rows:
                 raise ValueError(f"文件总行数({len(df_raw)})小于标题行数({title_rows})")
             
-            # 提取最后一行标题作为列名
+            # pandas方案：只提取最后一行标题作为列名
             header_row = df_raw.iloc[title_rows - 1]
             
             # 转换为字符串列表，过滤空值
@@ -53,7 +92,7 @@ class ExcelService:
                     # 如果列名为空，使用列索引作为默认名称
                     headers.append(f"列{i+1}")
             
-            logger.info(f"提取到 {len(headers)} 个列名: {headers}")
+            logger.info(f"pandas方案提取到 {len(headers)} 个列名: {headers}")
             return headers
             
         except Exception as e:
@@ -114,9 +153,9 @@ class ExcelService:
             target_cell.number_format = source_cell.number_format
     
     @staticmethod
-    def copy_title_rows_with_format(source_wb_path: str, target_ws, title_rows: int):
+    def copy_title_rows_with_openpyxl(source_wb_path: str, target_ws, title_rows: int):
         """
-        复制标题行及其格式到目标工作表
+        使用openpyxl复制标题行及其格式到目标工作表（仅适用于xlsx文件）
         
         Args:
             source_wb_path: 源文件路径
@@ -168,8 +207,67 @@ class ExcelService:
                     target_ws.column_dimensions[col_letter].width = source_ws.column_dimensions[col_letter].width
                     
         except Exception as e:
-            logger.warning(f"复制格式时发生错误: {str(e)}")
-    
+            logger.warning(f"openpyxl复制格式时发生错误: {str(e)}")
+            raise e
+
+    @staticmethod
+    def copy_title_rows_with_pandas(source_file_path: str, target_ws, title_rows: int):
+        """
+        使用pandas复制标题行到目标工作表（适用于所有格式文件，但只复制数据，不复制格式）
+        
+        Args:
+            source_file_path: 源文件路径
+            target_ws: 目标工作表
+            title_rows: 标题行数（对pandas来说，实际只会复制最后一行作为标题）
+        """
+        try:
+            # 读取文件获取标题
+            if source_file_path.endswith('.csv'):
+                df_raw = pd.read_csv(source_file_path, encoding='utf-8', header=None)
+            else:
+                df_raw = pd.read_excel(source_file_path, header=None)
+            
+            if len(df_raw) < title_rows:
+                raise ValueError(f"文件总行数({len(df_raw)})小于标题行数({title_rows})")
+            
+            # pandas方案：只复制最后一行标题（第title_rows-1行）
+            header_row = df_raw.iloc[title_rows - 1] if title_rows > 0 else df_raw.iloc[0]
+            
+            # 将标题行写入目标工作表的第一行
+            for col_idx, value in enumerate(header_row, start=1):
+                target_ws.cell(row=1, column=col_idx, value=value)
+                
+            logger.info(f"pandas方案：复制了1行标题（原第{title_rows}行）")
+                    
+        except Exception as e:
+            logger.warning(f"pandas复制标题时发生错误: {str(e)}")
+            raise e
+
+    @staticmethod
+    def copy_title_rows_with_format(source_wb_path: str, target_ws, title_rows: int):
+        """
+        智能选择复制标题行的方案
+        
+        Args:
+            source_wb_path: 源文件路径
+            target_ws: 目标工作表
+            title_rows: 标题行数
+        """
+        file_ext = os.path.splitext(source_wb_path)[1].lower()
+        
+        # 仅当文件格式为xlsx时使用openpyxl方案
+        if file_ext == '.xlsx':
+            logger.info(f"使用openpyxl方案复制标题行，文件: {source_wb_path}")
+            try:
+                ExcelService.copy_title_rows_with_openpyxl(source_wb_path, target_ws, title_rows)
+                return
+            except Exception as e:
+                logger.warning(f"openpyxl方案失败，回落到pandas方案: {str(e)}")
+        else:
+            logger.info(f"文件格式为{file_ext}，使用pandas方案复制标题行")
+        
+        # 其他情况或openpyxl失败时，使用pandas方案
+        ExcelService.copy_title_rows_with_pandas(source_wb_path, target_ws, title_rows)
     @staticmethod
     def validate_filename(filename: str) -> bool:
         """验证文件名是否包含特殊字符"""
@@ -224,7 +322,9 @@ class ExcelService:
         # 读取所有文件
         dataframes = []
         file_names = []
-        title_df = None
+        first_file_path = None
+        first_file_ext = None
+        first_file_columns = None  # 记录第一个文件的列名，作为统一标准
         
         for file_info in file_infos:
             # 兼容新旧格式
@@ -237,28 +337,50 @@ class ExcelService:
                 file_path = file_info
                 original_name = ExcelService.extract_original_filename(file_path)
             
+            # 记录第一个文件的路径和扩展名，用于决定标题复制方案
+            if first_file_path is None:
+                first_file_path = file_path
+                first_file_ext = os.path.splitext(file_path)[1].lower()
+            
             file_names.append(original_name)
             
-            # 读取文件
+            # 根据文件格式选择读取方式
             if file_path.endswith('.csv'):
-                df = pd.read_csv(file_path, encoding='utf-8')
+                if title_rows > 0:
+                    # 有标题行，先读取所有行
+                    df_raw = pd.read_csv(file_path, encoding='utf-8', header=None)
+                    if len(df_raw) <= title_rows:
+                        logger.warning(f"文件 {original_name} 行数不足，跳过")
+                        continue
+                    # 设置正确的列名并获取数据
+                    df = df_raw.iloc[title_rows:].copy()
+                    df.columns = df_raw.iloc[title_rows-1].tolist() if title_rows > 0 else range(len(df.columns))
+                else:
+                    df = pd.read_csv(file_path, encoding='utf-8')
             else:
-                df = pd.read_excel(file_path)
+                if title_rows > 0:
+                    # 有标题行，先读取所有行
+                    df_raw = pd.read_excel(file_path, header=None)
+                    if len(df_raw) <= title_rows:
+                        logger.warning(f"文件 {original_name} 行数不足，跳过")
+                        continue
+                    # 设置正确的列名并获取数据
+                    df = df_raw.iloc[title_rows:].copy()
+                    df.columns = df_raw.iloc[title_rows-1].tolist() if title_rows > 0 else range(len(df.columns))
+                else:
+                    df = pd.read_excel(file_path)
             
-            logger.info(f"读取文件: {original_name}, 行数: {len(df)}, 列数: {len(df.columns)}")
+            # 如果是第一个文件，记录其列名作为标准
+            if first_file_columns is None:
+                first_file_columns = df.columns.tolist()
+                logger.info(f"以第一个文件的列名为准: {first_file_columns}")
             
-            # 提取标题行（第一个文件）
-            if title_df is None:
-                title_df = df.head(title_rows).copy()
-                logger.info(f"提取标题行: {title_rows} 行")
-            
-            # 获取数据行（跳过标题）
-            data_df = df.iloc[title_rows:].copy() if len(df) > title_rows else pd.DataFrame()
+            logger.info(f"读取文件: {original_name}, 数据行数: {len(df)}, 列数: {len(df.columns)}")
             
             # 添加来源文件列，使用原始文件名
-            if not data_df.empty:
-                data_df['来源文件'] = original_name
-                dataframes.append(data_df)
+            if not df.empty:
+                df['来源文件'] = original_name
+                dataframes.append(df)
         
         if not dataframes:
             raise ValueError("没有找到有效的数据行")
@@ -266,43 +388,85 @@ class ExcelService:
         # 合并所有数据
         logger.info("开始合并数据...")
         
-        # 获取所有列名
-        all_columns = set()
-        for df in dataframes:
-            all_columns.update(df.columns)
-        all_columns = list(all_columns)
+        # 使用第一个文件的列名作为最终输出的标准列名
+        # 添加来源文件列
+        final_columns = first_file_columns + ['来源文件']
+        logger.info(f"最终输出列名（以第一个文件为准）: {final_columns}")
         
-        # 确保来源文件列在最后
-        if '来源文件' in all_columns:
-            all_columns.remove('来源文件')
-            all_columns.append('来源文件')
-        
-        # 统一列结构
+        # 统一列结构：所有文件都按第一个文件的列名对齐
         aligned_dataframes = []
         for df in dataframes:
-            aligned_df = pd.DataFrame(columns=all_columns)
-            for col in df.columns:
-                if col in aligned_df.columns:
+            aligned_df = pd.DataFrame(columns=final_columns)
+            
+            # 按照第一个文件的列名顺序填充数据
+            for col in first_file_columns:
+                if col in df.columns:
                     aligned_df[col] = df[col].values
+                else:
+                    # 如果某个文件缺少第一个文件中的列，用空值填充
+                    aligned_df[col] = None
+                    logger.warning(f"文件缺少列'{col}'，已用空值填充")
+            
+            # 填充来源文件列
+            aligned_df['来源文件'] = df['来源文件'].values
+            
             aligned_dataframes.append(aligned_df)
         
         # 合并数据
         merged_data = pd.concat(aligned_dataframes, ignore_index=True)
-        
-        # 为标题添加来源文件列
-        if '来源文件' not in title_df.columns:
-            title_df['来源文件'] = ''
-        
-        # 合并标题和数据
-        final_df = pd.concat([title_df, merged_data], ignore_index=True)
         
         # 保存结果
         output_dir = os.path.join(result_dir, "merge", task_id)
         os.makedirs(output_dir, exist_ok=True)
         output_file = os.path.join(output_dir, f"{task_id}.xlsx")
         
-        final_df.to_excel(output_file, index=False)
-        logger.info(f"合并完成，输出文件: {output_file}")
+        # 根据第一个文件的格式决定保存方式
+        if first_file_ext == '.xlsx' and title_rows > 0:
+            logger.info("使用openpyxl方案保存合并文件（保留格式）")
+            try:
+                # 使用openpyxl保存，保留标题格式
+                wb = Workbook()
+                ws = wb.active
+                
+                # 复制第一个文件的标题行格式（前面的列）
+                ExcelService.copy_title_rows_with_openpyxl(first_file_path, ws, title_rows)
+                
+                # 手动添加"来源文件"列的标题（在最后一列）
+                if title_rows > 0:
+                    # 在最后一行标题（第title_rows行）添加"来源文件"
+                    last_col = len(first_file_columns) + 1  # +1因为是1-based索引
+                    ws.cell(row=title_rows, column=last_col, value="来源文件")
+                
+                # 添加数据行
+                data_start_row = title_rows + 1
+                for r_idx, row in enumerate(dataframe_to_rows(merged_data, index=False, header=False), start=data_start_row):
+                    for c_idx, value in enumerate(row, start=1):
+                        ws.cell(row=r_idx, column=c_idx, value=value)
+                
+                wb.save(output_file)
+                logger.info(f"openpyxl方案合并完成，输出文件: {output_file}")
+            except Exception as e:
+                logger.warning(f"openpyxl方案失败，回落到pandas方案: {str(e)}")
+                # 回落到pandas方案
+                if title_rows > 0:
+                    # 创建标题行（使用第一个文件的列名）
+                    title_row_data = pd.DataFrame([final_columns], columns=final_columns)
+                    final_df = pd.concat([title_row_data, merged_data], ignore_index=True)
+                else:
+                    final_df = merged_data
+                final_df.to_excel(output_file, index=False, header=(title_rows == 0))
+                logger.info(f"pandas方案合并完成，输出文件: {output_file}")
+        else:
+            logger.info("使用pandas方案保存合并文件")
+            # pandas方案：标题行作为第一行数据
+            if title_rows > 0:
+                # 创建标题行（使用第一个文件的列名）
+                title_row_data = pd.DataFrame([final_columns], columns=final_columns)
+                final_df = pd.concat([title_row_data, merged_data], ignore_index=True)
+                final_df.to_excel(output_file, index=False, header=False)
+            else:
+                merged_data.to_excel(output_file, index=False)
+            logger.info(f"pandas方案合并完成，输出文件: {output_file}")
         
         return output_file
     
@@ -420,20 +584,38 @@ class ExcelService:
             output_file_path = os.path.join(output_dir, filename)
             
             if title_rows > 0:
-                # 有标题行的情况：使用openpyxl保留格式
-                wb = Workbook()
-                ws = wb.active
+                # 有标题行的情况：根据文件格式选择处理方案
+                file_ext = os.path.splitext(file_path)[1].lower()
                 
-                # 首先复制标题行及其格式
-                ExcelService.copy_title_rows_with_format(file_path, ws, title_rows)
-                
-                # 然后添加数据行
-                data_start_row = title_rows + 1
-                for r_idx, row in enumerate(dataframe_to_rows(group_data_clean, index=False, header=False), start=data_start_row):
-                    for c_idx, value in enumerate(row, start=1):
-                        ws.cell(row=r_idx, column=c_idx, value=value)
-                
-                wb.save(output_file_path)
+                if file_ext == '.xlsx':
+                    logger.info(f"使用openpyxl方案保存拆分文件: {filename}")
+                    try:
+                        # 使用openpyxl保留格式
+                        wb = Workbook()
+                        ws = wb.active
+                        
+                        # 复制标题行及其格式（直接复制所有标题行）
+                        ExcelService.copy_title_rows_with_openpyxl(file_path, ws, title_rows)
+                        
+                        # 然后添加数据行
+                        data_start_row = title_rows + 1
+                        for r_idx, row in enumerate(dataframe_to_rows(group_data_clean, index=False, header=False), start=data_start_row):
+                            for c_idx, value in enumerate(row, start=1):
+                                ws.cell(row=r_idx, column=c_idx, value=value)
+                        
+                        wb.save(output_file_path)
+                    except Exception as e:
+                        logger.warning(f"openpyxl方案失败，回落到pandas方案: {str(e)}")
+                        # 回落到pandas方案
+                        header_row = pd.DataFrame([group_data_clean.columns.tolist()], columns=group_data_clean.columns)
+                        final_df = pd.concat([header_row, group_data_clean], ignore_index=True)
+                        final_df.to_excel(output_file_path, index=False, header=False)
+                else:
+                    logger.info(f"文件格式为{file_ext}，使用pandas方案保存拆分文件: {filename}")
+                    # pandas方案：只包含标题行所在的那1行
+                    header_row = pd.DataFrame([group_data_clean.columns.tolist()], columns=group_data_clean.columns)
+                    final_df = pd.concat([header_row, group_data_clean], ignore_index=True)
+                    final_df.to_excel(output_file_path, index=False, header=False)
             else:
                 # 没有标题行，直接保存数据
                 group_data_clean.to_excel(output_file_path, index=False)
