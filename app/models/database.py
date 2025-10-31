@@ -36,7 +36,7 @@ class Task(SQLModel, table=True):
     group_column: Optional[str] = Field(default=None)  # 分组列名（拆分用）
     
     # 文件信息
-    input_files: str = Field(default="[]")  # JSON字符串存储文件列表
+    input_files: str = Field(default="[]")  # JSON字符串存储文件信息列表，格式：[{"temp_path": "...", "original_name": "..."}]
     output_file: Optional[str] = Field(default=None)  # 输出文件路径
     
     # 时间戳

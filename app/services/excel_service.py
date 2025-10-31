@@ -199,7 +199,7 @@ class ExcelService:
     
     @staticmethod
     def merge_excel_files(
-        file_paths: List[str], 
+        file_infos: List[dict], 
         title_rows: int, 
         task_id: str,
         result_dir: str
@@ -208,7 +208,7 @@ class ExcelService:
         合并多个 Excel 文件
         
         Args:
-            file_paths: 文件路径列表
+            file_infos: 文件信息列表，每个元素包含 {temp_path: str, original_name: str} 或只是文件路径字符串（兼容旧版本）
             title_rows: 标题行数
             task_id: 任务ID
             result_dir: 结果目录
@@ -226,10 +226,17 @@ class ExcelService:
         file_names = []
         title_df = None
         
-        for file_path in file_paths:
-            file_name = os.path.basename(file_path)
-            # 提取原始文件名
-            original_name = ExcelService.extract_original_filename(file_path)
+        for file_info in file_infos:
+            # 兼容新旧格式
+            if isinstance(file_info, dict):
+                # 新格式：包含文件信息
+                file_path = file_info['temp_path']
+                original_name = file_info['original_name']
+            else:
+                # 旧格式：只有文件路径，需要解析
+                file_path = file_info
+                original_name = ExcelService.extract_original_filename(file_path)
+            
             file_names.append(original_name)
             
             # 读取文件

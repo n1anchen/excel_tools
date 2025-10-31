@@ -120,7 +120,7 @@ async def get_user_info(
 
     # 获取Session ID (从request.session中获取，这是SessionMiddleware存储的位置)
     session_id = request.session.get("session_id", "未设置")
-    
+
     # 如果session中没有session_id，尝试从用户数据库记录中获取
     if session_id == "未设置" and user.session_id:
         session_id = user.session_id
@@ -156,22 +156,30 @@ async def get_user_tasks(
         try:
             input_files = json.loads(task.input_files)
             original_filenames = []
-            for file_path in input_files:
-                # 从文件路径中提取原始文件名
-                filename = os.path.basename(file_path)
-                if "_ORIG_" in filename:
-                    # 提取 ORIG_ 后面的部分
-                    original_part = filename.split("_ORIG_", 1)[1]
-                    # 获取真实的文件扩展名（从临时文件名末尾获取）
-                    file_ext = os.path.splitext(filename)[1]  # 如 .xlsx
-                    # 去掉扩展名后还原原始文件名（将 _DOT_ 和 _SPACE_ 替换回来）
-                    name_without_ext = os.path.splitext(original_part)[0]
-                    restored_name = name_without_ext.replace("_DOT_", ".").replace("_SPACE_", " ")
-                    # 重新组合完整的原始文件名
-                    original_name = restored_name + file_ext
-                    original_filenames.append(original_name)
-                else:
-                    original_filenames.append(filename)
+
+            # 检查新格式（包含文件信息）还是旧格式（只有路径）
+            if input_files and isinstance(input_files[0], dict):
+                # 新格式：[{"temp_path": "...", "original_name": "..."}]
+                for file_info in input_files:
+                    original_filenames.append(file_info.get("original_name", "未知文件"))
+            else:
+                # 旧格式：["path1", "path2"]，兼容处理
+                for file_path in input_files:
+                    # 从文件路径中提取原始文件名
+                    filename = os.path.basename(file_path)
+                    if "_ORIG_" in filename:
+                        # 提取 ORIG_ 后面的部分
+                        original_part = filename.split("_ORIG_", 1)[1]
+                        # 获取真实的文件扩展名（从临时文件名末尾获取）
+                        file_ext = os.path.splitext(filename)[1]  # 如 .xlsx
+                        # 去掉扩展名后还原原始文件名（将 _DOT_ 和 _SPACE_ 替换回来）
+                        name_without_ext = os.path.splitext(original_part)[0]
+                        restored_name = name_without_ext.replace("_DOT_", ".").replace("_SPACE_", " ")
+                        # 重新组合完整的原始文件名
+                        original_name = restored_name + file_ext
+                        original_filenames.append(original_name)
+                    else:
+                        original_filenames.append(filename)
 
             # 如果是单个文件，直接使用第一个文件名；如果是多个文件，用逗号连接
             if len(original_filenames) == 1:
@@ -180,7 +188,7 @@ async def get_user_tasks(
                 task_info["original_filename"] = ", ".join(original_filenames)
             else:
                 task_info["original_filename"] = None
-        except (json.JSONDecodeError, IndexError):
+        except (json.JSONDecodeError, IndexError, KeyError):
             task_info["original_filename"] = None
 
         # 检查输出文件是否存在
@@ -221,15 +229,12 @@ async def upload_files(
         # 重置文件指针
         await file.seek(0)
 
-        # 生成唯一文件名，保留原始文件名信息
+        # 生成简洁的唯一文件名，保留正确的扩展名
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         # 获取文件扩展名
         file_ext = os.path.splitext(file.filename)[1]  # 包含点号，如 .xlsx
-        # 使用特殊分隔符将原始文件名编码到临时文件名中（但不包括扩展名）
-        original_name_without_ext = os.path.splitext(file.filename)[0]  # 不包括扩展名
-        safe_original_name = original_name_without_ext.replace(".", "_DOT_").replace(" ", "_SPACE_")
-        # 创建临时文件名：UUID_时间戳_ORIG_安全文件名 + 真实扩展名
-        filename = f"{user.user_uuid}_{timestamp}_ORIG_{safe_original_name}{file_ext}"
+        # 创建简洁的临时文件名：UUID_时间戳 + 真实扩展名
+        filename = f"{user.user_uuid}_{timestamp}{file_ext}"
         file_path = os.path.join("temp_files", filename)
 
         # 保存文件（使用已读取的内容）
@@ -238,7 +243,7 @@ async def upload_files(
 
         uploaded_files.append({
             "original_name": file.filename,
-            "saved_path": file_path,
+            "temp_path": file_path,
             "size": file_size
         })
 
@@ -249,15 +254,15 @@ async def upload_files(
 @app.post("/api/merge")
 async def merge_excel(
     title_rows: int = Form(...),
-    file_paths: str = Form(...),  # JSON 字符串
+    file_infos: str = Form(...),  # JSON 字符串，包含文件信息列表
     user: User = Depends(get_current_user),
     session: Session = Depends(get_session)
 ):
     """合并 Excel 文件"""
     try:
-        # 解析文件路径
-        paths = json.loads(file_paths)
-        if not paths:
+        # 解析文件信息
+        file_info_list = json.loads(file_infos)
+        if not file_info_list:
             raise HTTPException(status_code=400, detail="未选择文件")
 
         # 生成任务ID
@@ -269,7 +274,7 @@ async def merge_excel(
             user_id=user.id,
             task_type=TaskType.MERGE,
             title_rows=title_rows,
-            input_files=json.dumps(paths),
+            input_files=json.dumps(file_info_list),  # 存储完整文件信息
             status=TaskStatus.PROCESSING,
             started_at=datetime.now()
         )
@@ -279,9 +284,9 @@ async def merge_excel(
         logger.info(f"开始合并任务: {task_id}, 用户: {user.user_uuid}")
 
         try:
-            # 执行合并
+            # 执行合并，传递完整文件信息
             output_file = ExcelService.merge_excel_files(
-                paths, title_rows, task_id, "result_files"
+                file_info_list, title_rows, task_id, "result_files"
             )
 
             # 更新任务状态
@@ -311,29 +316,43 @@ async def merge_excel(
             raise HTTPException(status_code=500, detail=f"合并失败: {str(e)}")
 
     except json.JSONDecodeError:
-        raise HTTPException(status_code=400, detail="文件路径格式错误")
+        raise HTTPException(status_code=400, detail="文件信息格式错误")
 
 @app.post("/api/split/preview-headers")
 async def preview_headers(
-    file_path: str = Form(...),
     title_rows: int = Form(...),
+    file_path: str = Form(None),  # 兼容旧版本
+    file_info: str = Form(None),  # 新版本，JSON 字符串，包含文件信息
     user: User = Depends(get_current_user)
 ):
     """预览 Excel 文件的标题行列名"""
     try:
-        if not file_path or not os.path.exists(file_path):
+        # 兼容处理新旧格式
+        if file_info:
+            # 新格式：使用文件信息
+            file_info_data = json.loads(file_info)
+            actual_file_path = file_info_data.get('temp_path')
+        elif file_path:
+            # 旧格式：直接使用文件路径
+            actual_file_path = file_path
+        else:
+            raise HTTPException(status_code=400, detail="未选择文件")
+
+        if not actual_file_path or not os.path.exists(actual_file_path):
             raise HTTPException(status_code=400, detail="文件不存在")
 
         # 提取标题行
-        headers = ExcelService.extract_headers(file_path, title_rows)
+        headers = ExcelService.extract_headers(actual_file_path, title_rows)
 
-        logger.info(f"预览标题行成功，用户: {user.user_uuid}, 文件: {file_path}")
+        logger.info(f"预览标题行成功，用户: {user.user_uuid}, 文件: {actual_file_path}")
 
         return {
             "headers": headers,
             "count": len(headers)
         }
 
+    except json.JSONDecodeError:
+        raise HTTPException(status_code=400, detail="文件信息格式错误")
     except ValueError as e:
         logger.error(f"预览标题行失败: {str(e)}")
         raise HTTPException(status_code=400, detail=str(e))
@@ -345,13 +364,28 @@ async def preview_headers(
 async def split_excel(
     title_rows: int = Form(...),
     group_column: str = Form(...),
-    file_path: str = Form(...),
+    file_path: str = Form(None),  # 兼容旧版本
+    file_info: str = Form(None),  # 新版本，JSON 字符串，包含文件信息
     user: User = Depends(get_current_user),
     session: Session = Depends(get_session)
 ):
     """拆分 Excel 文件"""
     try:
-        if not file_path:
+        # 兼容处理新旧格式
+        if file_info:
+            # 新格式：使用文件信息
+            file_info_data = json.loads(file_info)
+            if not file_info_data or not file_info_data.get("temp_path"):
+                raise HTTPException(status_code=400, detail="未选择文件")
+            actual_file_path = file_info_data['temp_path']
+            file_data_for_storage = [file_info_data]
+        elif file_path:
+            # 旧格式：直接使用文件路径
+            if not file_path:
+                raise HTTPException(status_code=400, detail="未选择文件")
+            actual_file_path = file_path
+            file_data_for_storage = [file_path]  # 存储为旧格式，历史记录会正确处理
+        else:
             raise HTTPException(status_code=400, detail="未选择文件")
 
         # 生成任务ID
@@ -364,7 +398,7 @@ async def split_excel(
             task_type=TaskType.SPLIT,
             title_rows=title_rows,
             group_column=group_column,
-            input_files=json.dumps([file_path]),
+            input_files=json.dumps(file_data_for_storage),  # 存储文件信息
             status=TaskStatus.PROCESSING,
             started_at=datetime.now()
         )
@@ -376,7 +410,7 @@ async def split_excel(
         try:
             # 执行拆分
             output_file = ExcelService.split_excel_file(
-                file_path, title_rows, group_column, task_id, "result_files"
+                actual_file_path, title_rows, group_column, task_id, "result_files"
             )
 
             # 更新任务状态
@@ -405,15 +439,18 @@ async def split_excel(
             logger.error(f"拆分任务失败: {task_id}, 错误: {str(e)}")
             raise HTTPException(status_code=500, detail=f"拆分失败: {str(e)}")
 
+    except json.JSONDecodeError:
+        raise HTTPException(status_code=400, detail="文件信息格式错误")
     except Exception as e:
         if "HTTPException" not in str(type(e)):
             logger.error(f"拆分任务异常: {str(e)}")
             raise HTTPException(status_code=500, detail=f"处理失败: {str(e)}")
         raise e
 
-@app.get("/api/download/{task_id}")
+@app.api_route("/api/download/{task_id}", methods=["GET", "HEAD"])
 async def download_file(
     task_id: str,
+    request: Request,
     user: User = Depends(get_current_user),
     session: Session = Depends(get_session)
 ):
@@ -451,6 +488,18 @@ async def download_file(
         'Expires': '0'
     }
 
+    # 对于 HEAD 请求，返回带有正确头信息的响应，但不包含文件内容
+    if request.method == "HEAD":
+        file_size = os.path.getsize(task.output_file)
+        headers['Content-Length'] = str(file_size)
+        from fastapi.responses import Response
+        return Response(
+            content="",
+            media_type=media_type,
+            headers=headers
+        )
+
+    # 对于 GET 请求，返回文件内容
     return FileResponse(
         path=task.output_file,
         filename=filename,
