@@ -162,8 +162,13 @@ async def get_user_tasks(
                 if "_ORIG_" in filename:
                     # 提取 ORIG_ 后面的部分
                     original_part = filename.split("_ORIG_", 1)[1]
-                    # 还原原始文件名（将 _DOT_ 和 _SPACE_ 替换回来）
-                    original_name = original_part.replace("_DOT_", ".").replace("_SPACE_", " ")
+                    # 获取真实的文件扩展名（从临时文件名末尾获取）
+                    file_ext = os.path.splitext(filename)[1]  # 如 .xlsx
+                    # 去掉扩展名后还原原始文件名（将 _DOT_ 和 _SPACE_ 替换回来）
+                    name_without_ext = os.path.splitext(original_part)[0]
+                    restored_name = name_without_ext.replace("_DOT_", ".").replace("_SPACE_", " ")
+                    # 重新组合完整的原始文件名
+                    original_name = restored_name + file_ext
                     original_filenames.append(original_name)
                 else:
                     original_filenames.append(filename)
@@ -218,9 +223,13 @@ async def upload_files(
 
         # 生成唯一文件名，保留原始文件名信息
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        # 使用特殊分隔符将原始文件名编码到临时文件名中
-        safe_original_name = file.filename.replace(".", "_DOT_").replace(" ", "_SPACE_")
-        filename = f"{user.user_uuid}_{timestamp}_ORIG_{safe_original_name}"
+        # 获取文件扩展名
+        file_ext = os.path.splitext(file.filename)[1]  # 包含点号，如 .xlsx
+        # 使用特殊分隔符将原始文件名编码到临时文件名中（但不包括扩展名）
+        original_name_without_ext = os.path.splitext(file.filename)[0]  # 不包括扩展名
+        safe_original_name = original_name_without_ext.replace(".", "_DOT_").replace(" ", "_SPACE_")
+        # 创建临时文件名：UUID_时间戳_ORIG_安全文件名 + 真实扩展名
+        filename = f"{user.user_uuid}_{timestamp}_ORIG_{safe_original_name}{file_ext}"
         file_path = os.path.join("temp_files", filename)
 
         # 保存文件（使用已读取的内容）

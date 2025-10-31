@@ -185,9 +185,14 @@ class ExcelService:
         if "_ORIG_" in temp_filename:
             # 提取 _ORIG_ 之后的部分
             orig_part = temp_filename.split("_ORIG_", 1)[1]
-            # 还原原始文件名
-            original_name = orig_part.replace("_DOT_", ".").replace("_SPACE_", " ")
-            return os.path.splitext(original_name)[0]  # 去除扩展名
+            # 获取真实的文件扩展名
+            file_ext = os.path.splitext(temp_filename)[1]  # 如 .xlsx
+            # 去掉扩展名后还原原始文件名
+            name_without_ext = os.path.splitext(orig_part)[0]
+            restored_name = name_without_ext.replace("_DOT_", ".").replace("_SPACE_", " ")
+            # 重新组合完整的原始文件名
+            original_name = restored_name + file_ext
+            return original_name
         else:
             # 如果没有找到标记，使用原来的逻辑
             return os.path.splitext(os.path.basename(temp_file_path))[0]
